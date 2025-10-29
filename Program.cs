@@ -2,17 +2,17 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using static System.Windows.Forms.VisualStyles.VisualStyleElement.TrackBar;
 
 namespace SpotifyController
 {
-    internal static class Program
+    internal static partial class Program
     {
         public static readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BjornBEs", "SpotifyController", "Config.json");
         [DllImport("user32.dll")]
@@ -40,14 +40,18 @@ namespace SpotifyController
 
         private static NotifyIcon trayIcon;
         private static PopupForm popup;
-        private static Config config;
+        public static Config config;
         private static MessageWindow messageWindow;
         private static readonly object popupLock = new object();
         private static FileSystemWatcher configWatcher;
+        private static ToolStripButton removeFromStartButton;
+        private static ToolStripButton addToStartButton;
+        private static ToolStripButton loginToSpotifyButton;
 
         [STAThread]
         private static void Main()
         {
+
             // Ensure Directories exists
             string dirPath = Path.GetDirectoryName(ConfigPath);
             if (!Directory.Exists(dirPath))
@@ -56,18 +60,52 @@ namespace SpotifyController
             }
             LoadConfig();
 
+            if (!StartupHelper.IsInStartup() && config.FirstTimeRunApp)
+            {
+                StartupHelper.AddToStartup();
+            }
+            if (config.FirstTimeRunApp)
+            {
+                config.FirstTimeRunApp = false;
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
             trayIcon = new NotifyIcon
             {
                 Text = "Spotify Controller",
-                Icon = SystemIcons.Information,
+                Icon = SystemIcons.Application,
                 Visible = true,
                 ContextMenuStrip = new ContextMenuStrip()
             };
-            trayIcon.ContextMenuStrip.Items.Add("Reload", null, (s, e) => Reload());
-            trayIcon.ContextMenuStrip.Items.Add("Exit", null, (s, e) => Application.Exit());
+
+#if DEBUG
+            trayIcon.ContextMenuStrip.Items.Add(new ToolStripTextBox() { Text = "== DEBUG =="});
+#endif
+            loginToSpotifyButton = new ToolStripButton() { Text = "Login To Spotify" }.Also((item) => item.Click += (s, e) => LoginSpotify());
+            trayIcon.ContextMenuStrip.Items.Add(loginToSpotifyButton);
+
+            trayIcon.ContextMenuStrip.Items.Add(new ToolStripSeparator());
+
+            removeFromStartButton = new ToolStripButton() { Text = "Remove From Startup" }.Also((item) => item.Click += (s, e) => RemoveFromStartUpTaryClick());
+            trayIcon.ContextMenuStrip.Items.Add(removeFromStartButton);
+            addToStartButton = new ToolStripButton() { Text = "Add To Startup" }.Also((item) => item.Click += (s, e) => AddToStartUpTaryClick());
+            trayIcon.ContextMenuStrip.Items.Add(addToStartButton);
+
+            trayIcon.ContextMenuStrip.Items.Add(new ToolStripSeparator());
+
+            trayIcon.ContextMenuStrip.Items.Add(new ToolStripButton() { Text = "Reload" }.Also((item) => item.Click += (s, e) => Reload()));
+            trayIcon.ContextMenuStrip.Items.Add(new ToolStripButton() { Text = "Exit" }.Also((item) => item.Click += (s, e) => Application.Exit()));
+
+            if (StartupHelper.IsInStartup())
+            {
+                removeFromStartButton.Available = false;
+            }
+            else
+            {
+                addToStartButton.Available = false;
+            }
 
             messageWindow = new MessageWindow();
             RegisterHotkeys(messageWindow.Handle);
@@ -77,11 +115,11 @@ namespace SpotifyController
             popup.Show();          // forces handle creation
             popup.Hide();          // hide immediately
 
-            trayIcon.ShowBalloonTip(100, "Spotify Controller",
-                "🎧 Ready!\nUse your configured hotkeys to control Spotify.", ToolTipIcon.Info);
+            trayIcon.ShowBalloonTip(300, "Spotify Controller",
+                "Ready!\nUse your configured hotkeys to control Spotify.", ToolTipIcon.None);
 
             // Setup config watcher
-            configWatcher = new FileSystemWatcher(AppDomain.CurrentDomain.BaseDirectory, "config.json")
+            configWatcher = new FileSystemWatcher(Path.GetDirectoryName(ConfigPath), "config.json")
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
                 EnableRaisingEvents = true
@@ -102,6 +140,39 @@ namespace SpotifyController
             trayIcon.Visible = false;
         }
 
+        static bool HasInternetAccess()
+        {
+            try
+            {
+                Ping myPing = new Ping();
+                string host = "google.com";
+                byte[] buffer = new byte[32];
+                int timeout = 1000;
+                PingOptions pingOptions = new PingOptions();
+                PingReply reply = myPing.Send(host, timeout, buffer, pingOptions);
+                return (reply.Status == IPStatus.Success);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        static void RemoveFromStartUpTaryClick()
+        {
+            StartupHelper.RemoveFromStartup();
+            removeFromStartButton.Available = false;
+            addToStartButton.Available = true;
+            trayIcon.Text = "Spotify Controller";
+        }
+        static void AddToStartUpTaryClick()
+        {
+            StartupHelper.AddToStartup();
+            removeFromStartButton.Available = true;
+            addToStartButton.Available = false;
+            trayIcon.Text = "Spotify Controller";
+        }
+
         static void Reload()
         {
             Task.Delay(200).ContinueWith(_ =>
@@ -109,12 +180,19 @@ namespace SpotifyController
                 try
                 {
                     LoadConfig();
-                    trayIcon.ShowBalloonTip(500, "Spotify Controller", "🔄 Config reloaded!", ToolTipIcon.Info);
+                    trayIcon.ShowBalloonTip(200, "Spotify Controller", "🔄 Config reloaded!", ToolTipIcon.Info);
                     UnregisterHotkeys(messageWindow.Handle);
                     RegisterHotkeys(messageWindow.Handle);
                 }
                 catch { }
             });
+        }
+
+        // ===== Spotify API =====
+
+        private static void LoginSpotify()
+        {
+            SpotifyService.Login(config).GetAwaiter().GetResult();
         }
 
         // ===== CONFIG SYSTEM =====
@@ -145,17 +223,24 @@ namespace SpotifyController
 
         private static string GetCurrentTrack()
         {
-            foreach (Process proc in Process.GetProcessesByName("Spotify"))
+            if (!HasInternetAccess())
             {
-                if (proc.MainWindowHandle != IntPtr.Zero)
+                foreach (Process proc in Process.GetProcessesByName("Spotify"))
                 {
-                    StringBuilder sb = new StringBuilder(512);
-                    GetWindowText(proc.MainWindowHandle, sb, sb.Capacity);
-                    string title = sb.ToString();
+                    if (proc.MainWindowHandle != IntPtr.Zero)
+                    {
+                        StringBuilder sb = new StringBuilder(512);
+                        GetWindowText(proc.MainWindowHandle, sb, sb.Capacity);
+                        string title = sb.ToString();
 
-                    if (!string.IsNullOrEmpty(title) && !title.Equals("Spotify", StringComparison.OrdinalIgnoreCase))
-                        return title;
+                        if (!string.IsNullOrEmpty(title) && !title.Equals("Spotify", StringComparison.OrdinalIgnoreCase))
+                            return title;
+                    }
                 }
+            }
+            else
+            {
+                return SpotifyService.GetCurrentTrack().GetAwaiter().GetResult();
             }
             return "Spotify";
         }
@@ -167,8 +252,25 @@ namespace SpotifyController
 
             if (popup.IsHandleCreated)
             {
-                popup.Invoke(new Action(() =>
-                    popup.ShowTrack(action, track, config.Popup.DurationMs, config.Popup.FadeSpeedMs)));
+                if (HasInternetAccess())
+                {
+                    var trackInfo = SpotifyService.GetPlayingTrackAsync().GetAwaiter().GetResult();
+                    popup.ShowTrack(
+                        "Now Playing",
+                        trackInfo.Title,
+                        config.Popup.DurationMs,
+                        config.Popup.FadeSpeedMs,
+                        trackInfo.Artist,
+                        trackInfo.Album,
+                        trackInfo.Duration,
+                        trackInfo.AlbumArt
+                    );
+                }
+                else
+                {
+                    popup.Invoke(new Action(() =>
+                        popup.ShowTrack(action, track, config.Popup.DurationMs, config.Popup.FadeSpeedMs)));
+                }
             }
             else
             {
@@ -213,127 +315,5 @@ namespace SpotifyController
                 UnregisterHotKey(handle, i);
         }
 
-        // ===== MESSAGE WINDOW =====
-        private class MessageWindow : NativeWindow, IDisposable
-        {
-            public MessageWindow() => CreateHandle(new CreateParams());
-
-            protected override void WndProc(ref Message m)
-            {
-                if (m.Msg == WM_HOTKEY)
-                {
-                    int id = m.WParam.ToInt32();
-                    switch (id)
-                    {
-                        case 1:
-                            SendToSpotify(MediaCommand.PlayPause);
-                            break;
-                        case 2:
-                            SendToSpotify(MediaCommand.Next);
-                            Task.Delay(600).ContinueWith(_ => ShowPopup("Next Track", GetCurrentTrack()));
-                            break;
-                        case 3:
-                            SendToSpotify(MediaCommand.Previous);
-                            Task.Delay(600).ContinueWith(_ => ShowPopup("Previous Track", GetCurrentTrack()));
-                            break;
-                        case 4:
-                            SendToSpotify(MediaCommand.Stop);
-                            break;
-                    }
-                }
-                base.WndProc(ref m);
-            }
-
-            public void Dispose() => DestroyHandle();
-        }
-
-        // ===== SINGLE POPUP FORM =====
-        private class PopupForm : Form
-        {
-            private readonly Label label;
-            private CancellationTokenSource fadeCts;
-
-            public PopupForm()
-            {
-                Size = new Size(300, 80);
-                FormBorderStyle = FormBorderStyle.None;
-                StartPosition = FormStartPosition.Manual;
-                ShowInTaskbar = false;
-                TopMost = true;
-                BackColor = Color.FromArgb(35, 35, 35);
-                Opacity = 0;
-
-                Rectangle screen = Screen.PrimaryScreen.WorkingArea;
-                Location = new Point(screen.Right - Width - 20, screen.Bottom - Height - 20);
-
-                label = new Label
-                {
-                    Dock = DockStyle.Fill,
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    ForeColor = Color.White,
-                    Font = new Font("Segoe UI", 11, FontStyle.Bold)
-                };
-                Controls.Add(label);
-            }
-
-            public void ShowTrack(string action, string track, int durationMs, int fadeSpeedMs)
-            {
-                fadeCts?.Cancel();
-                fadeCts = new CancellationTokenSource();
-                CancellationToken token = fadeCts.Token;
-
-                label.Text = $"{action}\n{track}";
-                if (!Visible) Show();
-
-                Task.Run(async () =>
-                {
-                    try
-                    {
-                        // Fade in
-                        for (double i = 0; i <= 1 && !token.IsCancellationRequested; i += 0.1)
-                        {
-                            Invoke(new Action(() => Opacity = i));
-                            await Task.Delay(fadeSpeedMs, token);
-                        }
-
-                        await Task.Delay(durationMs, token);
-
-                        // Fade out
-                        for (double i = 1; i >= 0 && !token.IsCancellationRequested; i -= 0.1)
-                        {
-                            Invoke(new Action(() => Opacity = i));
-                            await Task.Delay(fadeSpeedMs, token);
-                        }
-
-                        Invoke(new Action(() => Hide()));
-                    }
-                    catch (TaskCanceledException) { }
-                });
-            }
-        }
-
-        // ===== CONFIG STRUCTURE =====
-        private class Config
-        {
-            public HotkeyMap Hotkeys { get; set; } = new HotkeyMap();
-            public PopupSettings Popup { get; set; } = new PopupSettings();
-
-            public static Config Default() => new Config();
-
-            public class HotkeyMap
-            {
-                public string PlayPause { get; set; } = "Ctrl+Up";
-                public string Next { get; set; } = "Ctrl+Right";
-                public string Previous { get; set; } = "Ctrl+Left";
-                public string Stop { get; set; } = "Ctrl+Down";
-            }
-
-            public class PopupSettings
-            {
-                public bool Enabled { get; set; } = true;
-                public int DurationMs { get; set; } = 1600;
-                public int FadeSpeedMs { get; set; } = 20;
-            }
-        }
     }
 }
